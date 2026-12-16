@@ -16,6 +16,8 @@
 #   sudo bash tools/go.sh --workload fail --block A  W6 slot A: OpenFaaS + Fn (runbook §38; ~1.5 h)
 #   sudo bash tools/go.sh --workload fail --block B  W6 slot B: Knative + OpenWhisk, incl. OpenWhisk 16 vs 2 (§38; ~2.3 h)
 #   sudo bash tools/go.sh --workload fail --block A2 W6 slot A base + over again, over at 3008 requests (§38.7; ~30 min)
+#   sudo bash tools/go.sh --workload efee     energy each platform adds over plain Docker (runbook §42; ~3.5 h)
+#   sudo bash tools/go.sh --workload efee --amend 42.9   light platforms' energy fee at 300 requests/s, c = 4 (§42.9; ~3 h)
 #   sudo bash tools/go.sh --workload payload --amend 33.1   W1 Knative 64k c=8 + 512k bridge (§33, ~1 h)
 #   sudo bash tools/go.sh --arm owlog29 --amend 33.2        OW log stores at c=8, cli + driver (§33, ~50 min)
 #   sudo bash tools/go.sh --revisit 33                   both §33 amendments back to back (33.1 then 33.2, ~2 h)
@@ -57,7 +59,7 @@ while [ $# -gt 0 ]; do
         --part) PART="${2:-}"; shift ;;
         --revisit) REVISIT="${2:-}"; shift ;;
         --block) BLOCK="${2:-}"; shift ;;
-        *) echo "unknown option: $1 (use --workload cpu|payload|memory|burst|cold|io|fail, --part N, --amend ID, --arm ID, --rerun N, --status, --stop)" >&2; exit 2 ;;
+        *) echo "unknown option: $1 (use --workload cpu|payload|memory|burst|cold|io|fail|efee, --part N, --amend ID, --arm ID, --rerun N, --status, --stop)" >&2; exit 2 ;;
     esac
     shift
 done
@@ -69,7 +71,8 @@ case "$WORKLOAD" in
     cold) MAX_H=4 ;;       # 8 legs, ~6 min Knative reset per cold run; expected ~2.5 h (runbook §32)
     io) MAX_H=8 ;;         # 48 legs + 8 probe deploys + per-leg swaps + 2 plain targets; expected ~5-5.5 h (runbook §36.2)
     fail) MAX_H=4 ;;       # W6, always one slot (--block A|B): 12 or 15 legs; expected ~1.5 / ~2.3 h (runbook §38)
-    *) echo "unknown --workload '$WORKLOAD' (cpu|payload|memory|burst|cold|io|fail)" >&2; exit 2 ;;
+    efee) MAX_H=6 ;;       # 10 platform legs + 11 plain blocks at 60 requests/s; expected ~3.5 h (runbook §42.2)
+    *) echo "unknown --workload '$WORKLOAD' (cpu|payload|memory|burst|cold|io|fail|efee)" >&2; exit 2 ;;
 esac
 # W5 slot (runbook §36.2): one of two ~3 h halves of the I/O session, own prefix io_a_ / io_b_.
 if [ -n "$BLOCK" ]; then
@@ -82,9 +85,10 @@ if [ -n "$BLOCK" ]; then
 fi
 [ "$WORKLOAD" = fail ] && [ -z "$BLOCK" ] && [ "$ACTION" != status ] && [ "$ACTION" != stop ] && { echo "--workload fail needs --block A (OpenFaaS + Fn) or B (Knative + OpenWhisk)" >&2; exit 2; }
 # Amendment (runbook §28.8 style): a few named legs under their own prefix.
-AMEND_ARGS=() SESS_NAME="$(case "$WORKLOAD" in payload) echo payload ;; memory) echo mem ;; burst) echo burst ;; cold) echo cold ;; io) echo "io${BLOCK:+_$(echo "$BLOCK" | tr AB ab)}" ;; fail) echo "w6_$(echo "$BLOCK" | tr AB ab)" ;; *) echo final ;; esac)"
+AMEND_ARGS=() SESS_NAME="$(case "$WORKLOAD" in payload) echo payload ;; memory) echo mem ;; burst) echo burst ;; cold) echo cold ;; io) echo "io${BLOCK:+_$(echo "$BLOCK" | tr AB ab)}" ;; fail) echo "w6_$(echo "$BLOCK" | tr AB ab)" ;; efee) echo efee ;; *) echo final ;; esac)"
 if [ -n "$AMEND" ]; then
     AMEND_ARGS=(--amend "$AMEND"); MAX_H=2; SESS_NAME="${SESS_NAME}_amend${AMEND/./_}"
+    [ "$WORKLOAD:$AMEND" = efee:42.9 ] && MAX_H=5   # 9 legs + 10 plain blocks, ~3 h (runbook §42.9)
 fi
 # Arm (runbook §29 style): a named comparison under its own prefix; reuses AMEND_ARGS to reach run_final.
 if [ -n "$ARM" ]; then
@@ -110,16 +114,22 @@ if [ -n "$REVISIT" ]; then
         *) echo "unknown --revisit '$REVISIT' (known: 33)" >&2; exit 2 ;;
     esac
 fi
+# Ubuntu's daily package timers (§42.7: an unattended upgrade ran inside efee_of_2). Stopped for
+# the session, started again at its end (run_final.sh exit trap, --stop, the guard). A stop does
+# not survive a reboot, so the timers also come back after one.
+APT_TIMERS="apt-daily.timer apt-daily-upgrade.timer"
+apt_restore_cmd="for t in $APT_TIMERS; do systemctl is-enabled --quiet \$t && systemctl start --no-block \$t; done; true"
 if [ "$ACTION" = stop ]; then
     systemctl stop "$UNIT" 2>/dev/null || true
     systemctl stop saqef-guard.timer 2>/dev/null || true
     systemctl stop saqef-screen 2>/dev/null || true
+    bash -c "$apt_restore_cmd"
     systemctl start display-manager
     echo "stopped; desktop restored. Partial results: sudo bash tools/go.sh --status"
     exit 0
 fi
 if [ "$ACTION" = status ]; then
-    S=$(ls -td "$REPO"/results/final_session "$REPO"/results/payload_session "$REPO"/results/payload_amend*_session "$REPO"/results/owlog*_session "$REPO"/results/mem_session "$REPO"/results/mem[2-9]_session "$REPO"/results/burst_session "$REPO"/results/burst_amend*_session "$REPO"/results/cold_session "$REPO"/results/cold_p*_session "$REPO"/results/io_session "$REPO"/results/io_[ab]_session "$REPO"/results/io_b2_session "$REPO"/results/w6_[ab]_session "$REPO"/results/w6_a2_session 2>/dev/null | head -1)
+    S=$(ls -td "$REPO"/results/final_session "$REPO"/results/payload_session "$REPO"/results/payload_amend*_session "$REPO"/results/owlog*_session "$REPO"/results/mem_session "$REPO"/results/mem[2-9]_session "$REPO"/results/burst_session "$REPO"/results/burst_amend*_session "$REPO"/results/cold_session "$REPO"/results/cold_p*_session "$REPO"/results/io_session "$REPO"/results/io_[ab]_session "$REPO"/results/io_b2_session "$REPO"/results/w6_[ab]_session "$REPO"/results/w6_a2_session "$REPO"/results/efee_session "$REPO"/results/efee_amend*_session 2>/dev/null | head -1)
     echo "== service"; systemctl status "$UNIT" --no-pager 2>/dev/null | sed -n 1,5p || echo "  not running"
     [ -n "$S" ] || { echo "  no session yet"; exit 0; }
     echo "== session: $(basename "$S")"
@@ -187,6 +197,20 @@ for i in $(seq 1 90); do
     [ "$i" = 90 ] && { echo "Knative did not come back in 15 min:"; echo "$pods"; exit 1; }
 done
 
+# 2b. stop the package timers; wait out a package job already running (at most 20 min)
+systemctl stop $APT_TIMERS 2>/dev/null || true
+for i in $(seq 1 120); do
+    busy=""
+    for u in apt-daily.service apt-daily-upgrade.service; do
+        systemctl is-active --quiet "$u" && busy="$busy $u"
+    done
+    [ -z "$busy" ] && break
+    [ "$i" = 1 ] && say "waiting for a system package job to finish:$busy"
+    [ "$i" = 120 ] && { bash -c "$apt_restore_cmd"; echo "STOPPED: system package job still running after 20 min:$busy"; exit 1; }
+    sleep 10
+done
+say "apt timers stopped for the session"
+
 # 3. pre-flight: everything except desktop/interactive applications must already be fine (every chained session)
 if [ "${#CHAIN[@]}" -gt 0 ]; then
     out=""
@@ -201,6 +225,7 @@ if [ -n "$real" ]; then
     echo
     echo "STOPPED before measuring anything. Fix these first:"
     echo "$real"
+    bash -c "$apt_restore_cmd"
     exit 1
 fi
 say "pre-flight OK (desktop/interactive applications are handled next)"
@@ -213,7 +238,7 @@ say "pre-flight OK (desktop/interactive applications are handled next)"
 systemctl stop saqef-guard.timer 2>/dev/null || true
 systemctl reset-failed saqef-guard.service 2>/dev/null || true
 systemd-run --unit saqef-guard --on-active="$((MAX_H * 60 + 15))min" \
-    systemctl start display-manager >/dev/null
+    bash -c "$apt_restore_cmd; systemctl start display-manager" >/dev/null
 if [ "${#CHAIN[@]}" -gt 0 ]; then
     cmd=""
     for i in "${!CHAIN[@]}"; do

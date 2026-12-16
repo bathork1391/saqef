@@ -49,6 +49,10 @@ from concurrent.futures import ThreadPoolExecutor
 
 # ---------------------------------------------------------------------------
 # Power / carbon model constants (Caribou, SOSP'24; Hidden Carbon Footprint, SoCC'24)
+# LEGACY: the modelled energy/gCO2 fields built from these constants are kept only so that
+# closed sessions' outputs stay comparable. The paper does not use them: P_BUSY_CORE_W is
+# retired (runbook §25.1; energy is RAPL, probe basis), and PUE is not applied to a single
+# machine (paper Eq. 7: CO2 = E x I).
 P_BUSY_CORE_W = 3.5          # W per fully-busy core (dynamic portion)
 P_IDLE_BASE_W = 30.0         # machine idle baseline W (override with --idle-w)
 PUE = 1.15                   # power usage effectiveness
@@ -370,6 +374,28 @@ def host_cpu_ticks():
         return sum(vals) - vals[3] - vals[4]  # total - idle - iowait
     except Exception:
         return None
+
+
+def docker_daemons_cpu_sec():
+    """Cumulative CPU seconds of the Docker daemons, or None (runbook §42.6).
+
+    Sum of cgroup v2 cpu.stat usage_usec of system.slice/docker.service (dockerd, docker-proxy)
+    and system.slice/containerd.service (containerd and every containerd-shim). This CPU is
+    outside every container cgroup, so it sits inside host CPU but in neither cp nor function.
+    Recorded per run, not gated."""
+    tot, found = 0, 0
+    for svc in ("docker.service", "containerd.service"):
+        try:
+            with open("/sys/fs/cgroup/system.slice/%s/cpu.stat" % svc) as f:
+                for line in f:
+                    k, v = line.split()
+                    if k == "usage_usec":
+                        tot += int(v)
+                        found += 1
+                        break
+        except (OSError, ValueError):
+            pass
+    return tot / 1e6 if found else None
 
 
 def host_cpu_busy_total():
@@ -1707,6 +1733,7 @@ def run_once(args, cp_sub):
     # included busy ticks from a non-load stretch. Self-consistent after v9.10, but
     # the headroom was exactly what inflated the old wall-based sat% to 112% on the
     # short windows. Moving the read here makes host_window_s == wall_s by ordering.
+    docker_before = docker_daemons_cpu_sec()
     host_before = host_cpu_ticks()
     t_host_before = time.perf_counter()
     # The instrument's own CPU over the window (runbook §32): this process (sampler threads,
@@ -1768,6 +1795,7 @@ def run_once(args, cp_sub):
     # window and push host_saturation_pct spuriously over 100%.
     host_after = host_cpu_ticks()
     t_host_after = time.perf_counter()
+    docker_after = docker_daemons_cpu_sec()
     ru_self1, ru_kids1 = resource.getrusage(resource.RUSAGE_SELF), resource.getrusage(resource.RUSAGE_CHILDREN)
     steal_after = steal_ticks()
     stop.set()
@@ -2024,6 +2052,9 @@ def run_once(args, cp_sub):
         "embodied_dram_g_per_gb_h": round(embodied_per_gb, 4),
         "host_cpu_sec": round(host_cpu_sec, 2) if host_cpu_sec is not None else None,
         "host_window_s": round(host_window_s, 3) if host_window_s is not None else None,
+        # Docker daemons' CPU over the host window (runbook §42.6): dockerd, docker-proxy, containerd, shims.
+        "docker_daemons_cpu_sec": (round(docker_after - docker_before, 3)
+                                   if docker_before is not None and docker_after is not None else None),
         "host_saturation_pct": host_saturation_pct,
         "host_plausible": host_plausible,
         "host_saturated": host_saturated,

@@ -1,4 +1,4 @@
-# Next steps (kept current; last updated 2026-10-22)
+# Next steps (kept current; last updated 2026-12-12)
 
 The one place that says what is still to run or do. Details live in `TROUBLESHOOTING_RUNBOOK.md`
 (section numbers below). Results go to `../saqef-paper/VERIFIED_RESULTS.md`.
@@ -8,6 +8,53 @@ The one place that says what is still to run or do. Details live in `TROUBLESHOO
   CPU (§31.14); a power cut stops the session cleanly (§32).
 - Quit editors and other interactive applications; the session leaves the desktop itself.
 - Progress at any time: `sudo bash tools/go.sh --status`
+
+## Resume here (2026-12-12): energy fee redo done (§42.10); next: paper v20
+1. **Energy fee session done** (`efee_`, 2026-12-10/11, 21 of 21 legs and blocks on attempt 1;
+   outcome runbook §42.7, VERIFIED_RESULTS Part K). P1 fails (only the two OpenWhisk arms have a fee
+   above 0: 125.8 mJ default log collector, 10.6 mJ driver log store); P2 holds only as written
+   (OpenFaaS and Fn fees are not above 0, so the ratio means nothing; do not cite it); P3 missing
+   (OpenFaaS CPU fee −0.09 ms); P4 holds (log collector 115.2 mJ, 110.8–118.4). OpenFaaS pass 2 is
+   contaminated by Ubuntu's unattended upgrade (§42.7); pass 1 alone, post hoc: −2.8 mJ (−6.4 to 0.9).
+2. **Done 2026-12-11: apt timers stopped during nights** (§42.7). go.sh stops `apt-daily.timer` and
+   `apt-daily-upgrade.timer`, waits out a running package job, and the session's end starts them again.
+3. **Kernel changes at next reboot**: the upgrade installed 7.0.0-48 (sessions so far: 7.0.0-43).
+   User decision 2026-12-11: not a concern, no pinning; record the kernel in the session's notes.
+3b. **Energy fee redo done** (`efee_amend42_9_`, 2026-12-11/12, 19 of 19 on attempt 1; outcome runbook
+   §42.10, VERIFIED_RESULTS K-T5 to K-T8). OpenFaaS 3.0 mJ (2.3 to 3.9), Knative 3.9 mJ (3.6 to 4.7),
+   Fn not resolved, below 0.5 mJ. R1 fails (Fn), R2 and R3 hold. Open for the paper: say that the fee
+   is measured above the platform's own idle after the runs; on other idle choices it is higher
+   (K-T7, post hoc). No further fee session.
+   **Start here next (proposed 2026-12-12, user to confirm the two columns):** draft the v20 energy
+   table. Column 1, main result: energy above the platform's own idle (K-T6, Fn "not resolved, below
+   0.5 mJ"). Column 2, post hoc: total extra energy with idle included (K-T7: OpenFaaS 7.2, Fn 2.2,
+   Knative at least 12.9 mJ), valid only at 300 requests/s. Note under the table: "The total for
+   Knative is a lower bound: its shared services and Kubernetes also ran during the plain Docker
+   measurements." Do not change the idle basis to make Fn positive.
+3a. (done, see 3b) **Energy fee redo, pre-registered 2026-12-11 (runbook §42.9; §42.8 OpenFaaS-only withdrawn
+   before data).** User decision: redo every light-platform fee that came out at or below 0 and the
+   upgrade-hit leg, at a higher number, so the paper has presentable values. Design: OpenFaaS, Fn and
+   Knative in one session, plain Docker between every leg, **300 requests/s at c = 4, 15000 requests
+   per run**, handler **io_noop** (returns at once; switched from the sleep before data) (5 × efee_'s rate: the idle-subtraction error per request was as large as the fees at
+   60/s). OpenWhisk standalone is kept from efee_ (resolved, not hit). Reporting rule fixed before
+   data: a fee whose interval includes 0 is printed as "not resolved, below U mJ", never as a negative
+   number. Three passes (9 legs, 10 plain blocks; third pass added before data). efee_ stays in the
+   record. Run (charger on, battery charging, ~3 h):
+   `sudo bash tools/go.sh --workload efee --amend 42.9`. Adjudicate:
+   `python3 tools/efee_analysis.py --amend 42.9`; outcome §42.10, VERIFIED_RESULTS Part K.
+   **Status 2026-12-11 evening: ready, to run tonight.** All checks done before data (runbook §42.9):
+   pilot sleep vs no-op in plain Docker (10.2 vs 9.9 mJ per request, within noise; the sleep costs
+   little, the no-op is chosen so the platform's added energy is its own work); plain container at
+   300 requests/s with io_noop (15000 of 15000); `probe-io noop` passed on OpenFaaS, Fn and Knative;
+   tests pass; dry run lists 9 legs + 10 plain blocks. Supervisor told (2026-12-11): sleep and no-op
+   cost the same in plain Docker; the repeat uses the no-op at 300 requests/s with plain Docker
+   before and after each platform; results to follow.
+4. Paper v20 (`../saqef-paper/versions/v-20/`): control-plane cost in CPU time; energy called
+   "processor energy per request"; energy subsection: the fee over plain Docker from Part K,
+   light platforms from §42.10 (300 requests/s, no-op), OpenWhisk standalone from §42.7 (60
+   requests/s, 5 ms sleep), no ratio between the two groups. Retitle Table 6 (§4.1.3, v20-beta): "Steady load: energy per request of the whole
+   processor package, idle removed (mJ)"; same check for Figure 3's axis label and any other "extra
+   energy" wording.
 
 ## Resume here (2026-10-22: W6 done, §38.10, and in paper v10 as Section 4.10, Tables 16–17, A3; next: supervisor decisions)
 **Supervisor meeting decision (recorded 2026-10-19):** the next measurements are, in order,
@@ -71,6 +118,13 @@ VERIFIED_RESULTS Part G (G-T0–G-T2) and F-T6. 33.1 and 33.2 ran 2026-10-04; ou
 - W4: the within-run power-vs-load check (§25.6), now possible because `energy_trace.csv` records
   `host_busy_ticks` (§34.2); the `cold_` legs are the first data with it.
 - W4 Knative C4 (cold later bursts 17 % faster than warm at equal pods): cause not examined (§32.1).
+- **W6 half load: why cp per request moves in different directions (noted 2026-10-27; after the
+  supervisor meeting).** Half ÷ base, idle-subtracted: OpenFaaS 1.15 (all five half runs above all
+  five base runs), Knative 0.79 (all separated), Fn 0.89, OpenWhisk 0.88; H2 fails (§38.6, §38.10;
+  paper §4.10 "cause not examined"). Post hoc, existing W6 legs only (rule 4): per control-plane
+  container, CPU per request base vs half (which container moves: OpenFaaS gateway / provider /
+  NATS, Knative activator / autoscaler / Kourier / queue-proxy), and whether r_idle × T or the
+  per-request part carries the change (half runs are ~2× longer for the same N). Label post hoc.
 - **Done 2026-10-14 (§34.2 B, VERIFIED_RESULTS H-T2b; paper and MEETING_PREP synced):** W per busy core (noted 2026-10-14; paper §5.3, `tools/energy_linearity.py`, §34): the numerator
   is idle-subtracted power, the denominator is total host busy cores, which include the stacks' own
   ~0.5–0.6 core idle floor. At light load this pulls the 4.4–5.8 W values down. Recompute with the
@@ -117,6 +171,17 @@ processor speed (C below; new direction, partly answers host-specificity, needs 
 behind a flag). If the supervisor picks failures and faults, that comes first. Knative cold vs a
 pre-grown 16-pod warm pool rides along with whichever session runs (a cold and a warm-16 arm in the
 same session, about 1 h).
+- **Energy split model, second try (noted 2026-12-11; parked, only if the supervisors ask).** The
+  watts-per-core model failed (§39.5, 19 % vs 10 %) and must not be refitted on the same runs. Likely
+  reason: a platform's energy does not follow its CPU time. In W5 it cost 9.8 (OpenFaaS) to 27
+  (Knative) J per added CPU-second, against 2.2–3.0 W per busy core in the model; wake-ups, cores kept
+  out of deep sleep and clock speed are the likely missing terms. A fix would need: (1) per-run
+  counters, all cheap: interrupts and context switches (`/proc/stat`), deep-sleep time per core
+  (`cpuidle` in sysfs), average clock (per-core clock in the existing per-second sampler); (2) a new
+  pre-registered model with those terms, tested only on later sessions; (3) a check of the split
+  itself against component energies measured by knockout pairs (e.g. OpenWhisk log collector, §42
+  P4). Even if it passes, shared power (package awake) is handed out by a rule: an estimate, not a
+  measurement. Not done for the energy fee night (2026-12-11) to keep that session simple.
 - **Related-work experiments (noted 2026-10-14; order after offline A and B above).**
   C. Processor speed (**draft pre-registration: runbook §40, 2026-10-22**; after EcoFaaS [26], which sets core frequency
   per invocation). Our own data already points at it: with the clock capped at ~2.5 GHz by the

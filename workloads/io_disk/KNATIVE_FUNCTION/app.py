@@ -2,6 +2,7 @@
 #   workloads/io_spin:  the call spins the CPU for 5 ms (the in-session CPU-bound baseline)
 #   workloads/io_mixed: the call spins 2.5 ms, then waits 2.5 ms (time.sleep)
 #   workloads/io_sleep: the call waits 5 ms (time.sleep), no kernel I/O work
+#   workloads/io_noop:  the call returns at once, no wait and no work (energy fee, runbook §42.9)
 #   workloads/io_disk:  the call overwrites the same 4 KiB at offset 0 of one file per process
 #                       in the container's writable layer, then fsyncs it; the file never grows.
 #                       /var/tmp, not /tmp: Fn mounts /tmp as tmpfs, where fsync is a no-op
@@ -43,6 +44,8 @@ def _io():
         while time.perf_counter() - t0 < 0.0025:
             pass
         time.sleep(0.0025)
+    elif SAQEF_IO == "noop":
+        pass
     elif _FD is None:
         time.sleep(0.005)
     else:

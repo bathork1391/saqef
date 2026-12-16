@@ -3292,7 +3292,7 @@ class TestW5IoWorkload(unittest.TestCase):
     def test_arms_differ_only_in_io_kind(self):
         for f in self.FILES:
             a = open(os.path.join(REPO, "workloads", "io_sleep", f)).read().splitlines()
-            for arm in ("disk", "spin", "mixed"):
+            for arm in ("disk", "spin", "mixed", "noop"):
                 b = open(os.path.join(REPO, "workloads", "io_" + arm, f)).read().splitlines()
                 self.assertEqual(len(a), len(b), (arm, f))
                 diff = [(x, y) for x, y in zip(a, b) if x != y]
@@ -3307,6 +3307,19 @@ class TestW5IoWorkload(unittest.TestCase):
             r = m.main({})["body"]
             self.assertGreaterEqual(time.perf_counter() - t, 0.005, arm)
             self.assertRegex(r, r"^io=%s us=\d+ fs=\S+$" % arm[3:])
+
+    def test_noop_arm_returns_at_once_and_names_itself(self):
+        """Runbook §42.9: io_noop does no wait and no work; the other arms are unchanged by its branch."""
+        import time
+        m = self._ow("io_noop")
+        self.assertIsNone(m._FD)
+        t = time.perf_counter()
+        r = m.main({})["body"]
+        self.assertLess(time.perf_counter() - t, 0.001)
+        self.assertRegex(r, r"^io=noop us=\d+ fs=\S+$")
+        t = time.perf_counter()
+        self.assertRegex(self._ow("io_sleep").main({})["body"], r"^io=sleep ")
+        self.assertGreaterEqual(time.perf_counter() - t, 0.005)
 
     def test_mixed_arm_uses_about_half_the_cpu_of_spin(self):
         import time
@@ -4416,3 +4429,45 @@ class TestEnergySplit(unittest.TestCase):
             self.assertEqual(es.session_of(stamp), sess)
         for stamp in ("io_b_c1_kn_spin", "mem_c1_fn", "burst_amend31_13_fn", "tier1c1_of"):
             self.assertIsNone(es.session_of(stamp))
+
+
+class TestAptTimersStoppedForSession(unittest.TestCase):
+    """Runbook §42.7: an unattended upgrade ran inside efee_of_2. go.sh stops the apt timers and
+    waits out a running package job; run_final.sh refuses to start while one runs and starts the
+    enabled timers again on exit; --stop and the guard restore them too."""
+
+    def _stub(self, d, log):
+        p = os.path.join(d, "systemctl")
+        with open(p, "w") as f:
+            f.write('#!/bin/bash\necho "$*" >> %s\ncase "$*" in\n'
+                    '"is-enabled --quiet apt-daily.timer") exit 0;;\n'
+                    '"is-enabled --quiet apt-daily-upgrade.timer") exit 1;;\n'
+                    '"is-active --quiet apt-daily-upgrade.service") exit 0;;\n'
+                    '"is-active --quiet"*) exit 1;;\n'
+                    '"is-active "*) echo inactive;;\nesac\n' % log)
+        os.chmod(p, 0o755)
+
+    def test_helpers(self):
+        rf = open(os.path.join(REPO, "tools", "run_final.sh")).read()
+        src = rf[rf.index('APT_TIMERS="'):rf.index("preflight() {")]
+        with tempfile.TemporaryDirectory() as d:
+            log = os.path.join(d, "calls")
+            self._stub(d, log)
+            out = subprocess.run(["bash", "-c", src + '\necho "[$(apt_jobs_active)]"; restore_apt_timers'],
+                                 capture_output=True, text=True,
+                                 env=dict(os.environ, PATH=d + ":" + os.environ["PATH"])).stdout
+            calls = open(log).read()
+        self.assertIn("[ apt-daily-upgrade.service]", out)
+        self.assertIn("start --no-block apt-daily.timer", calls)
+        self.assertNotIn("start --no-block apt-daily-upgrade.timer", calls)   # disabled stays off
+
+    def test_wiring(self):
+        rf = open(os.path.join(REPO, "tools", "run_final.sh")).read()
+        self.assertIn('bad "system package job running:', rf)
+        self.assertIn("restore_gui() {\n    [ \"$RESTORE_GUI\" = 1 ] || return 0\n    restore_apt_timers", rf)
+        go = open(os.path.join(REPO, "tools", "go.sh")).read()
+        self.assertIn("systemctl stop $APT_TIMERS", go)
+        self.assertLess(go.index("systemctl stop $APT_TIMERS"), go.index("# 3. pre-flight"))
+        self.assertIn('bash -c "$apt_restore_cmd; systemctl start display-manager"', go)
+        stop = go[go.index('if [ "$ACTION" = stop ]; then'):]
+        self.assertLess(stop.index("apt_restore_cmd"), stop.index("exit 0"))

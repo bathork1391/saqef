@@ -109,12 +109,17 @@ whenever a new section records a bug, a gotcha or a "do not repeat".
 | `INCOMPLETE 2944/3000` on a c = 64 leg (hey sends TOTAL // c × c requests) | §38.6, §38.7 (over legs use 3008) |
 | W6 probe FAILS on Knative fail20 (16 % at c = 1, 24 % at c = 8, want 20 ± 3); slot B stops, nothing measured | §38.9 (per-pod counters over 16 pods round off; probe now 2000 GETs per phase on Knative) |
 | Can OpenWhisk standalone run more than 2 action containers? Does it change its numbers? | §38.10 (measured: 10 containers at c = 4/8, cp 0.95 / 1.153 ×, rps 1.64 / 2.36 ×; why 10, not 16); §37 is the earlier unmeasured smoke test |
+| Energy a platform adds over plain Docker; why Figure 3's energy follows the function; can control-plane energy be measured alone? | §42 (design, predictions; `--workload efee`) |
 | "Untracked host ms/inv" read as orchestration cost | §31.18 A (mostly hey, sampler, dockerd, kernel; not a platform metric) |
+| Splitting the energy fee into control-plane / Docker / kernel energy | §42.6 (not possible with one meter, §39.5; split the added CPU instead: cp, Docker fee, rest) |
 | Sub-100 ms timing claims from samples.csv | §31.18 B (sampler ~19 Hz: not resolvable; CPU totals unaffected) |
 | acceptance.json says "RAPL FIT ... NOT citable" on a citable leg | §31.18 A (model fit, warn only; RAPL energy unaffected) |
 | idle-w "bare" state read as a bare host | It is the k3s + Knative Serving + Kourier substrate with no function (`run_lock_session.sh` calibrate_all); the substrate stays up in every leg. Knative's +2.2 W is its 16 pods over the substrate, not substrate + pods (VERIFIED_RESULTS T11; paper §5.3, fixed 2026-10-12) |
 | `run_tier1_conc.sh --stamp-prefix=PFX` writes to a literal "--stamp-prefix=..." stamp | parameter-expansion typo, fixed 2026-10-12; no cited session used the `=` form |
 | session.log: "run_final.sh: line 472: agents_running: command not found" | §36.6 (stale name in `wait_for_box`; pre-flight check 6 still enforced; fixed 2026-10-20) |
+| Host CPU jumps ~1 core mid-leg while cp, function and Docker stay flat; idle probe power doubles; quiet-gate window shows systemd with huge "reaped" CPU | §42.7 (`apt-daily-upgrade.service`, unattended upgrades, ran during efee_of_2; the quiet gate runs before run 1 only; check `journalctl` for the leg window; go.sh stops the apt timers since 2026-12-11) |
+| Should the energy fee use a function that returns at once instead of the 5 ms sleep? Plain-path energy per request changes with the request rate | §42.9 pilot (unmeasured, 2026-12-11): no-op and sleep within noise (9.9 vs 10.2 mJ at 300 requests/s); per-request energy is wake-up cost, set by the rate (about 30 mJ at 60/s, about 10 mJ at 300/s); keep the sleep |
+| Fn's energy fee is about 0 although its runs draw more power than plain Docker; the fee changes with the idle value subtracted | §42.10 (a platform idles 0.6–1.3 W higher after its runs than freshly deployed; the cited basis is the leg's own probe after the runs; `tools/efee_idle_basis.py`) |
 
 ## 1. Noisy-neighbor contamination from background processes (incl. this interactive session)
 
@@ -5190,3 +5195,428 @@ checked against the published one before use (e.g. W3 OpenFaaS b100 0.477, W6 K1
 
 **Do not repeat:** ranking Knative or OpenWhisk against OpenFaaS or Fn on the fee (different slots);
 calling the fee "control-plane CPU".
+
+## 42. Energy the platform adds (energy fee) — pre-registration (written 2026-12-10, before any efee_ data)
+
+Workload efee: pre-registered
+
+### 42.1 Question
+
+How much processor energy does each platform add per request, over the same function in a plain
+Docker container, and does that energy follow the CPU time the platform adds? The supervisors
+asked (meeting of December 2026) for energy numbers closer to the control plane than the
+whole-package energy per request of Part A (paper Figure 3), which follows the function's CPU, not
+the control plane's (Part A T2, T3, T4: OpenFaaS lowest cp, Fn lowest function CPU and lowest
+energy). RAPL is one meter for the package, so the control plane's energy alone cannot be measured
+on one machine; the energy a platform adds can. Paper claim at stake: the energy subsection (what
+energy is reported, and whether energy follows CPU time).
+
+Data on disk answers it only weakly: W5 ran one plain block per slot at the end, after all legs
+(§36), one leg per platform, c = 1, unthrottled (about 145–175 requests/s), and the two slots were
+different days; the same plain test gave 14.5 mJ (io_a_) and 8.2 mJ (io_b2_), and subtracting across
+sessions gives impossible values (Fn final_ 47.1 mJ minus W5 plain spin about 61 mJ = −14 mJ).
+The earlier model split (offline B, §39) failed its accuracy rule and must not be refitted (§39.5).
+
+### 42.2 Design (fixed)
+
+- One handler for every target: `workloads/io_sleep` (W5's sleep arm: a 5 ms `time.sleep`, almost no
+  CPU), swapped in once at session start. With a 5 ms computing function the function's own energy
+  (about 60 mJ) and its run spread (3–9 mJ) hide the platform's part (W5 spin: 3 of 4 platforms
+  overlap the plain runs).
+- Every measured run at the same fixed rate, **60 requests/s**, c = 1, TOTAL = 3000 (about 50 s):
+  `SAQEF_QPS=60` for platform legs (hey -q, as W6 half), `--qps 60` for plain blocks (new in
+  `tools/plain_docker.py`, default 0 = unthrottled, W5 unchanged). 60 is below OpenWhisk standalone's
+  c = 1 ceiling with its default log collector (97 requests/s, owlog29_).
+- Five platform arms: OpenFaaS (of), Fn (fn), Knative (kn), OpenWhisk standalone with its default
+  log collector (owcli, `SAQEF_OW_LOGSTORE=cli`) and with the driver log store (owdrv, `=driver`).
+- Order, prefix `efee_`: plain 01, of 1, plain 02, fn 1, plain 03, kn 1, plain 04, owcli 1, plain 05,
+  owdrv 1, plain 06, owdrv 2, plain 07, owcli 2, plain 08, kn 2, plain 09, fn 2, plain 10, of 2,
+  plain 11. Every platform leg has a plain block right before and right after it; the second pass
+  reverses the order, so no platform is always early or late.
+- Platform legs: Part A protocol: light `--repeat 5`; OpenWhisk `--repeat 6 --discard-warmup 1
+  --ow-duration 420` + JVM thread sampler; `--cpu-probe 60` (idle probe), one `_r2` retry, settle
+  after verify, `--hygiene`, deployed-arm check (`SAQEF_EXPECT_IO=sleep`). Fn with
+  `FN_DISABLE_READONLY_ROOTFS=1` (as W5). Each leg tears its platform down; the k3s + Knative
+  substrate stays up throughout, in plain blocks too (as every session).
+- Plain blocks: `tools/plain_docker.py --arm sleep --concurrency 1 --qps 60 --repeat 3`, then its own
+  60 s idle probe; box hygiene and the quiet wait before each block; no retry.
+- In-session idle-w calibration for bare + all four platforms (5 × 3 × 60 s).
+- `sudo bash tools/go.sh --workload efee`. Expected about 3.5 h (calibration about 30 min, 10
+  platform legs about 90 min, 11 plain blocks about 60 min); watchdog 6 h.
+- Analysis: `tools/efee_analysis.py` (written before data; tests `tests/test_efee_analysis.py`,
+  which also check that its run order equals the driver's plan). Per run, energy per request with
+  the run's own idle probe (paper Eq. 6) and host CPU per request idle-subtracted. Per arm, its
+  platform runs from both passes are pooled against the plain runs of the blocks bracketing its legs:
+  **energy fee** = median(platform) − median(plain), mJ per request; **CPU fee** the same for host
+  CPU, ms per request; **J per CPU-second** = energy fee / CPU fee. 95 % intervals: percentile
+  bootstrap over runs within each group, 5000 resamples, seed 42.
+
+### 42.3 Anchors (W5, c = 1, sleep, unthrottled, one leg each, post hoc; context only)
+
+Energy fee: OpenFaaS 5.9, Fn 3.2 (io_a_, plain 14.5 mJ), Knative 19.4, OpenWhisk standalone driver
+27.0 mJ per request (io_b2_, plain 8.2 mJ); every platform run above every plain run. Host CPU fee:
+0.61, 0.60, 0.71, 2.81 ms; J per CPU-second 9.8, 5.2, 27.2, 9.6. OpenWhisk log collector (owlog29_,
+spin handler, c = 1, 97 vs 135 requests/s): 85.6 vs 41.7 mJ, cp 20.70 vs 2.77 ms (idle-subtracted).
+Offline B (§39.5): about 2.2 W per busy control-plane core, so about 18 ms × 2.2 W ≈ 40 mJ for the
+log collector.
+
+### 42.4 Predictions (numeric)
+
+- **P1** (the platform's energy is measurable): the energy fee's 95 % interval is above 0 for all 5
+  arms.
+- **P2** (Knative adds the most energy of the light platforms): Knative's fee ≥ 2 × OpenFaaS's and
+  ≥ 2 × Fn's (anchor 3.3 × and 6 ×).
+- **P3** (energy does not follow CPU time): Knative's J per added host CPU-second ≥ 1.5 × OpenFaaS's
+  (anchor 2.8 ×).
+- **P4** (the log collector's energy): owcli fee − owdrv fee ≥ 20 mJ per request, and its 95 %
+  interval above 0 (anchor about 40 mJ; threshold half of it).
+
+Descriptive, no verdict: OpenFaaS against Fn (W5 runs overlapped); the fee per pass; plain block
+medians in run order (drift within the session); latency fee; cp per request at 60 requests/s.
+
+### 42.5 Decision rules (frozen from here)
+
+1. A failed prediction is a finding; no leg or block is re-run to rescue one.
+2. A platform run is used if it is in the leg's `usable_runs` and its throughput is within ±5 % of 60
+   requests/s; a plain run if all 3000 requests were answered, its quiet-window busy share is ≤ 15 %
+   and its rate is within ±5 % of 60. `efee_analysis.py` applies this; nothing is dropped by hand.
+3. A platform leg that fails twice is missing; a failed plain block is not retried. An arm is judged
+   if at least one of its legs and at least one bracketing plain block have usable runs; otherwise it
+   is missing, and a prediction that needs it is "missing", not "fails".
+4. Everything is within this session; no value is compared with or pooled into another session.
+   W5 numbers above are context only.
+5. Energy: probe basis only (each leg's and each plain block's own idle probe).
+6. A session stopped by a power cut is void and repeated whole under a new prefix, after an
+   amendment line here; never pooled.
+7. Wording: the result is the energy a **platform** adds per request (control plane plus the work it
+   causes in the kernel and Docker), never "control-plane energy".
+8. Results: outcome in §42.x, tables in VERIFIED_RESULTS (new Part K), backup to `../saqef-paper/results/`.
+
+### 42.6 Amendment (2026-12-11, before any efee_ data): where the added CPU goes, descriptive
+
+Why: the energy fee cannot be split by program (one meter for the package; the watts-per-core model
+failed, §39.5). What can be shown is how the added **CPU** splits, with every part measured. Added
+before the night; no prediction, no gate, no verdict; P1–P4 and rules 1–8 unchanged.
+
+- New counter: `docker_daemons_cpu_sec`, the CPU of the cgroups `system.slice/docker.service`
+  (dockerd, docker-proxy) and `system.slice/containerd.service` (containerd, every containerd-shim),
+  cgroup v2 `usage_usec`. Read by the harness right before and after the host counter of each run and
+  idle probe (`saqef_harness.py`), and by `tools/plain_docker.py` per run and in its probe
+  (`docker_ms_inv_idle_sub`). It is outside every container cgroup, so it is part of host CPU but of
+  neither cp nor function. Idle on the box: about 0.36 cores.
+- `tools/efee_analysis.py`, per arm: cp ms (idle-subtracted, as before); **Docker fee** =
+  median(platform Docker ms) − median(bracketing plain Docker ms), both idle-subtracted; **rest** =
+  CPU fee − cp − Docker fee (kernel, function and load-generator differences). Table "Where the added
+  host CPU goes" in `efee.md`. Records without the counter give "—".
+- Knative: k3s-server (`k3s.service`) is not in the Docker cgroups; whatever it adds lands in rest.
+- Wording: CPU times only. The energy fee is not split into control plane, Docker and kernel energy
+  (rule 7; §39.5). The fee is an upper bound on the control plane's energy, never its value.
+
+### 42.7 Outcome (efee_, 2026-12-10/11, written 2026-12-11)
+
+Session `efee_`: 23:11–01:51 UTC, 10 platform legs and 11 plain blocks, all passed first time
+(failed_legs = 0, no `_r2`). Configuration checked in the leg logs: deployed arm io=sleep 20/20 on
+every leg; OpenWhisk log store `cli` on owcli 1–2, `driver` on owdrv 1–2. Charger on, battery full
+throughout (power logs). Numbers: `tools/efee_analysis.py` → `results/efee_analysis/efee.{json,md}`
+(rules 2–5 applied by the tool; nothing dropped by hand). Per request, medians over usable runs,
+10 platform runs and 12 plain runs per arm:
+
+| arm | platform mJ | plain mJ | energy fee mJ (95 %) | CPU fee ms | J per CPU-s | cp ms |
+|---|---|---|---|---|---|---|
+| OpenFaaS | 11.2 | 29.3 | −18.1 (−76.5 to −2.7) | −0.09 | — | 0.37 |
+| Fn | 30.5 | 30.9 | −0.4 (−4.1 to 3.3) | 0.44 | −0.8 | 0.73 |
+| Knative | 34.4 | 31.3 | 3.1 (−0.3 to 5.6) | 1.05 | 3.0 | 0.70 |
+| OpenWhisk standalone, default log collector | 157.1 | 31.3 | 125.8 (122.8 to 128.7) | 16.74 | 7.5 | 14.28 |
+| OpenWhisk standalone, driver log store | 44.0 | 33.4 | 10.6 (9.0 to 13.3) | 2.99 | 3.5 | 2.33 |
+
+**Verdicts (as pre-registered, rules applied literally).**
+- **P1 fails** (2 of 5 arms): only the two OpenWhisk arms have an interval above 0. Fn and Knative
+  intervals include 0; OpenFaaS's is below 0 (see contamination below). Finding: at 60 requests/s the
+  three light platforms add no processor energy this box can resolve. Their added host CPU is
+  0.4–1.1 ms per request; at the ~2–3 J per CPU-second seen here that is 1–3 mJ, while plain runs in
+  one block spread up to 11 mJ (block 09: 29.6–40.5) and block medians drift 27.0–35.9 mJ over the
+  night. The fee test cannot see 1–3 mJ.
+- **P2 holds as written, but carries no information**: Knative 3.1 ≥ 2 × (−18.1) and ≥ 2 × (−0.4)
+  only because both denominators are ≤ 0. The prediction assumed positive fees. It must not be cited
+  as "Knative adds at least twice the energy"; what can be said is that Knative's fee is the largest
+  of the three light platforms and its interval still includes 0.
+- **P3 missing**: OpenFaaS's CPU fee is −0.09 ms, so its J per CPU-second is undefined (rule 3's
+  "missing", not "fails").
+- **P4 holds**: owcli − owdrv = 115.2 mJ per request (110.8 to 118.4), far above the 20 mJ threshold
+  and about 3 × the 40 mJ anchor. Post hoc: 115.2 mJ over 13.75 ms of added host CPU = 8.4 J per
+  CPU-second for the log collector, against the 2.2 W per busy core of offline B (§39.5): the log
+  collector costs more energy than its CPU time at an average core's power.
+
+**Contamination of OpenFaaS pass 2 (efee_of_2; found in adjudication).** Ubuntu's
+`apt-daily-upgrade.service` (unattended upgrades, daily timer) ran 01:41:21–01:46:18 UTC and used
+271.5 CPU-s (journal). That covers runs 2–5 and the idle probe of efee_of_2. Evidence: host CPU
+0.38 cores in run 1, then 0.81, 1.47, 1.37, 1.42 and 1.40 cores in the probe, while cp (0.025–0.029),
+function (0.069–0.079) and Docker daemons (0.17–0.20 cores) stayed flat; the first quiet-gate
+window of plain block 11 shows systemd reaping 1343.8 % of one core over 20 s = 268.8 CPU-s
+(the exited upgrade). The probe took idle power 17.56 W (pass 1: 7.19 W), so the per-run idle-
+subtracted energy is −147.8, −91.1, −13.6, −5.6 and −0.4 mJ. The leg's gates did not catch it:
+the quiet gate runs before run 1 only, and rule 2 checks rate, not ambient load. Rule 1 forbids a
+re-run and rule 2 keeps the runs, so the pre-registered OpenFaaS fee (−18.1 mJ) stands in the
+record, marked contaminated. No other leg overlaps a system job: `apt-daily.service` ended at
+23:10:07 UTC, before the session started (23:11:03). Other jobs systemd started in the session
+were short (fwupd-refresh 3 ×, motd-news, NetworkManager-dispatcher), and no other leg shows a
+step in host CPU (every other usable run: 0.35–0.63 cores on light and owdrv legs, 1.35–1.45 on owcli).
+Post hoc, OpenFaaS pass 1 only (efee_of_1 against plain 01 and 02): 26.2 vs 29.1 mJ, fee −2.8 mJ
+(−6.4 to 0.9), CPU fee 0.50 ms. That does not change P1 (Fn and Knative already fail it) and
+OpenFaaS still shows no resolvable fee. The upgrade also installed kernel 7.0.0-48 (running:
+7.0.0-43) and new libc: the next reboot changes the kernel under every later session.
+
+**Descriptive (no verdict).** Fee per pass: Fn 2.1 / −3.6, Knative 3.5 / 4.6, owcli 126.2 / 125.2,
+owdrv 13.2 / 9.0 mJ. Latency fee 0.35 (OpenFaaS), 0.40 (Fn), 0.90 (Knative), 1.20 (owcli), 1.10 ms
+(owdrv). Where the added host CPU goes (§42.6, ms per request): owcli 16.74 = cp 14.28 + Docker 2.03
++ rest 0.42; owdrv 2.99 = 2.33 + 0.45 + 0.21; for the light platforms the CPU fee (−0.09 to 1.05) is
+smaller than run-to-run noise in the Docker term, so their split carries no information (OpenFaaS
+also contaminated). Plain-path energy itself: about 30 mJ per request for a 5 ms sleep at
+60 requests/s (Docker port forwarding, docker-proxy, hey and the container).
+
+**What the paper can say.** The energy a platform adds per request over plain Docker is measurable on
+one machine when it is large (OpenWhisk standalone: 126 mJ with its default log collector, 11 mJ with
+the driver log store, of which 115 mJ is the log collector). For OpenFaaS, Fn and Knative it is below
+what one RAPL meter resolves at 60 requests/s (a few mJ against ~30 mJ for the plain path); their
+control plane's cost is reported as CPU time. Wording per rule 7.
+
+**Tooling / gotcha.** Nights do not stop the apt timers (`apt-daily.timer`, `apt-daily-upgrade.timer`,
+next 04:10 and 06:26 PKT local, randomised); the quiet gate is checked before the first run only.
+Fixed 2026-12-11 (user decision): go.sh stops both timers before the pre-flight and waits up to
+20 min for a running `apt-daily*.service` to end; run_final.sh pre-flight check 9 refuses to start
+while one runs and records the timer state (pre-flight output and box_state); the timers are started
+again (enabled ones only) by run_final.sh's exit trap, `go.sh --stop` and the guard unit, and a
+reboot restores them anyway. Box hygiene only: no gate of a closed session changes.
+
+**Do not repeat.** Do not cite P2 as a ratio. Do not rerun efee_of_2 to rescue the OpenFaaS fee
+(rule 1); a new energy-fee session would be a new pre-registration with the apt timers stopped.
+
+### 42.8 Amendment: OpenFaaS energy fee in a clean session (written 2026-12-11, before any data)
+
+Amendment 42.8: withdrawn before any data (2026-12-11), replaced by §42.9. Its scope was too narrow:
+the redo covers every light platform with a fee at or below 0 and the upgrade-hit leg, at a higher
+request rate. Kept for the record; `--amend 42.8` is refused.
+
+**Why.** In `efee_`, OpenFaaS pass 2 (efee_of_2) overlapped Ubuntu's unattended upgrade (§42.7), so
+the recorded OpenFaaS fee (−18.1 mJ, −76.5 to −2.7) is contaminated. User decision 2026-12-11: keep
+every `efee_` number as recorded (Fn, Knative and both OpenWhisk arms were not hit), and measure
+OpenFaaS once more in a short session of its own. This is not a rescue re-run of efee_of_2 (§42.5
+rule 1): the `efee_` record and its verdicts stay as they are, and nothing from this session is
+pooled into `efee_` (rule 4). Question: with no system job running, does OpenFaaS add processor
+energy per request over plain Docker that one RAPL meter can resolve at 60 requests/s?
+
+**Design (fixed).** Same handler, rate and protocol as §42.2 and §42.6, OpenFaaS only:
+- Order, prefix `efee_amend42_8_`: plain 01, of 1, plain 02, of 2, plain 03 (every OpenFaaS leg
+  between two plain blocks; 2 platform legs, 3 plain blocks).
+- `workloads/io_sleep`, c = 1, TOTAL = 3000, 60 requests/s (`SAQEF_QPS=60`, plain `--qps 60`).
+  OpenFaaS legs: `--repeat 5`, `--cpu-probe 60`, one `_r2` retry, settle after verify, `--hygiene`,
+  deployed-arm check. Plain blocks: `--repeat 3` + own 60 s idle probe, no retry.
+- In-session idle-w calibration for bare + OpenFaaS only (2 × 3 × 60 s).
+- Apt timers stopped by go.sh (§42.7); the session records the running kernel (7.0.0-48 since the
+  upgrade; `efee_` ran on 7.0.0-43). Not a concern for a within-session fee (user, 2026-12-11).
+- `sudo bash tools/go.sh --workload efee --amend 42.8`. Expected about 50 min; watchdog 2 h.
+- Analysis: `python3 tools/efee_analysis.py --amend 42.8` (same arithmetic as §42.2 and §42.6;
+  arm `of` only; output `results/efee_amend42_8_analysis/`).
+
+**Anchors (`efee_`, context only, not compared by rule).** OpenFaaS pass 1 alone (post hoc, §42.7):
+fee −2.8 mJ (−6.4 to 0.9), CPU fee 0.50 ms; cp 0.37 ms. Fn −0.4 mJ (−4.1 to 3.3), Knative 3.1 mJ
+(−0.3 to 5.6). Plain block medians 27.0–35.9 mJ over the night.
+
+**Predictions.**
+- **R1** (OpenFaaS adds no energy one meter resolves): the OpenFaaS energy fee's 95 % interval
+  includes 0.
+- **R2** (it does add host CPU): the OpenFaaS CPU fee is above 0 ms.
+
+Descriptive, no verdict: fee per pass, cp ms, Docker fee and rest (§42.6), J per CPU-second if the
+CPU fee is above 0, latency fee, plain block medians.
+
+**Decision rules.** §42.5 rules 1, 2, 3, 5 and 7 apply unchanged. Within this session only: no
+value is pooled with or compared by rule against `efee_` (rule 4). So P1–P4 of §42.4 keep their
+§42.7 verdicts; P3 stays "missing" (a ratio of Knative in `efee_` to OpenFaaS here would cross
+sessions). A power cut voids the session (rule 6). Outcome in §42.9; table in VERIFIED_RESULTS
+Part K as "OpenFaaS, clean session (§42.8)", beside the contaminated `efee_` row, which stays.
+
+### 42.9 Amendment: light-platform energy fee at 300 requests/s (written 2026-12-11, before any data)
+
+Amendment 42.9: pre-registered
+
+**Why.** In `efee_` the light platforms' fees were not resolved: OpenFaaS −18.1 mJ (contaminated by
+the upgrade, §42.7), Fn −0.4 mJ, Knative 3.1 mJ, all intervals including or below 0. Checked on the
+`efee_` legs (2026-12-11): a light-platform run draws 8–10 W, of which only about 2 W is load above
+the leg's idle probe; at 60 requests/s every 0.1 W of drift between runs moves energy per request
+by 1.7 mJ (per-run values within one leg: OpenFaaS 22.8–29.6, Fn 27.0–33.8, Knative 32.3–40.7 mJ),
+as large as the fees sought. The idle-subtraction error per request scales as 1 / rate. This session
+measures the three light platforms again at 5 × the rate, in one session, so their rows share one
+rate. `efee_` stays in the record unchanged (rule 1: not a rescue re-run of any leg); nothing is pooled
+(rule 4). OpenWhisk standalone is not repeated: both its fees were resolved and the upgrade did not
+touch its legs; with its default log collector it cannot reach 300 requests/s (§29: 97 at c = 1).
+
+**Question.** At a rate where the idle-subtraction error is small, do OpenFaaS, Fn and Knative add
+processor energy per request over plain Docker that one RAPL meter resolves?
+
+**Design (fixed).**
+- Arms of, fn, kn. Order, prefix `efee_amend42_9_`: plain 01, of 1, plain 02, fn 1, plain 03, kn 1,
+  plain 04, kn 2, plain 05, fn 2, plain 06, of 2, plain 07, of 3, plain 08, fn 3, plain 09, kn 3,
+  plain 10 (9 platform legs, 10 plain blocks; three passes, the second reversed; each leg between two
+  plain blocks). Revised before any data (2026-12-11): a third pass added (15 platform runs per arm
+  instead of 10) to narrow the intervals; user decision, since this session cannot be repeated.
+- **`workloads/io_noop`** (revised before any data, see "Handler" below), **c = 4, 300 requests/s
+  aggregate** (75 per worker), **TOTAL = 15000** per run
+  (about 50 s, as in `efee_`). W5 sleep at c = 4, unthrottled: OpenFaaS 630, Fn 655, Knative 588
+  requests/s, so 300 is about half of each platform's ceiling. Plain blocks the same c, rate and TOTAL.
+- Platform legs `--repeat 5`, `--cpu-probe 60`, one `_r2` retry, settle after verify, `--hygiene`,
+  deployed-arm check, Fn with `FN_DISABLE_READONLY_ROOTFS=1`. Plain blocks `--repeat 5` (efee_: 3)
+  + own 60 s idle probe, no retry.
+- In-session idle-w calibration for bare + OpenFaaS, Fn, Knative.
+- Apt timers stopped by go.sh; kernel 7.0.0-48 recorded (efee_: 7.0.0-43; within-session only).
+- **Handler (revised 2026-12-11, before any data):** `workloads/io_noop`, a call that returns at once
+  (reply `io=noop`), instead of the 5 ms sleep. The pilot below found no difference in baseline or
+  noise between the two (9.9 vs 10.2 mJ per request in plain Docker, spread about ±0.4 mJ each), so
+  the choice is not made for precision. It is made so that what remains per request is the
+  platform's work on the smallest possible function, as the supervisor suggested, and the paper
+  needs no sentence on the sleep. A possible cost: the control plane may do slightly less per
+  request than with the sleep (W5, §36.9), so the fee may be slightly smaller. `io_noop` is the W5
+  handler with one constant changed; the four W5 arms gained the same `noop` branch, their own
+  behaviour unchanged (tests). Unmeasured checks before the night: the plain container (300.0
+  requests/s, 15000 of 15000, every reply io=noop, median 1.0 ms) and `probe-io noop` on OpenFaaS,
+  Fn and Knative (result recorded below). If the platform probe fails, the session runs with
+  `io_sleep` as first written, after an amendment line here; never mixed.
+  The OpenWhisk standalone rows stay from `efee_` (5 ms sleep, 60 requests/s, c = 1): the paper's
+  table note names handler and rate for both groups.
+- `sudo bash tools/go.sh --workload efee --amend 42.9`. Expected about 3 h; watchdog 5 h.
+- Analysis: `python3 tools/efee_analysis.py --amend 42.9` (same arithmetic as §42.2 and §42.6;
+  rate rule ±5 % of 300; plain runs need all 15000 answered). Output `results/efee_amend42_9_analysis/`.
+
+**Anchors (`efee_`, 60 requests/s, c = 1; context only).** CPU fee OpenFaaS 0.50 (pass 1), Fn 0.44,
+Knative 1.05 ms; at the 2–3 J per CPU-second seen there, 1–3 mJ per request.
+
+**Predictions.**
+- **R1** (resolved): each of the three arms' energy fee 95 % interval is above 0.
+- **R2** (Knative adds the most of the three): Knative's fee is the largest of the three.
+- **R3** (small next to OpenWhisk): each fee is below 10 mJ per request.
+
+**Reporting rule (fixed before data).** A fee whose 95 % interval includes 0 or lies below 0 is
+reported as "not resolved, below U mJ", with U the interval's upper bound (0 if the whole interval is
+below 0); its point value stays in VERIFIED_RESULTS but is not printed in the paper's table. A
+resolved fee is reported with its interval. The paper's energy fee table gives the light platforms
+from this session (300 requests/s, c = 4) and OpenWhisk standalone from `efee_` (60 requests/s,
+c = 1), with the rate in the table note; the `efee_` light-platform rows stay in VERIFIED_RESULTS.
+
+**Decision rules.** §42.5 rules 1, 2, 3, 5, 6 and 7 apply (rate ±5 % of 300). Within this session
+only; P1–P4 keep their §42.7 verdicts. Outcome in §42.10; table in VERIFIED_RESULTS Part K.
+
+**Pilot, sleep vs no-op (unmeasured, 2026-12-11, before any efee_amend42_9_ data; no design change).**
+Question raised by the supervisor: would a function that returns at once (no-op) be better than the
+5 ms sleep, since the sleep might cost energy of its own that differs from the control plane's?
+Check: the plain container alone (KNATIVE_FUNCTION image built from `workloads/io_sleep`, and a
+throwaway copy with `SAQEF_IO = "noop"` that skips the sleep), hey at c = 4, 300 requests/s,
+15000 requests per run, alternating sleep, no-op, sleep, no-op, sleep, no-op; before each run a
+30 s idle reading of RAPL package energy with the container up, subtracted per run. Desktop running,
+not quiet: informal, not citable; images and containers removed afterwards.
+
+| function | mJ per request, idle subtracted (3 runs) | mean | p50 latency |
+|---|---|---|---|
+| 5 ms sleep | 10.39, 10.54, 9.78 | 10.2 | 5.9 ms |
+| no-op | 10.29, 9.48, 10.05 | 9.9 | 1.0 ms |
+
+All runs 15000 of 15000 answered; idle 7.3–7.5 W, runs 10.3–10.6 W. Reading:
+- The sleep's own energy is within run-to-run noise (difference about 0.3 mJ, spread about ±0.5 mJ).
+  The per-request energy of the plain path is the cost of the processor waking to serve each request
+  (network, Docker, load generator, HTTP reply), which any function has. A no-op would not shrink the
+  baseline; it could only shrink the platform's fee a little (W5: lighter functions cost the control
+  plane at most as much per request as spin, §36.9). The sleep stays.
+- The rate matters: the same plain path cost about 30 mJ per request at 60 requests/s, c = 1 (`efee_`
+  blocks 27.0–35.9 mJ) and about 10 mJ at 300 requests/s, c = 4, with a run spread of about ±0.5 mJ.
+  This supports §42.9's higher rate. It also means energy per request depends on the request rate;
+  fees are compared only within one session at one rate (rule 4).
+
+
+**Platform probe, io_noop (unmeasured, 2026-12-11 14:54 UTC, kernel 7.0.0-48, before any
+efee_amend42_9_ data).** `tools/workload.sh swap io_noop`, `build`, `probe-io noop "openfaas fn
+knative"` with `FN_DISABLE_READONLY_ROOTFS=1`, then `restore` and `build` (handlers back to the
+committed spin, working tree clean). Every reply 2xx and naming io=noop:
+
+| platform | c = 1 ok | handler wait µs median | client ms median / p99 | c = 8 ok | client ms median / p99 |
+|---|---|---|---|---|---|
+| OpenFaaS | 300/300 | 0 | 1.35 / 3.64 | 300/300 | 2.92 / 5.15 |
+| Fn | 300/300 | 0 | 0.90 / 1.91 | 300/300 | 4.95 / 58.09 |
+| Knative | 300/300 | 0 | 4.37 / 56.65 | 300/300 | 5.89 / 59.69 |
+
+PROBE OK. The handler does no work on any platform (wait 0–1 µs). Client times are the probe's own
+Python client opening a new connection per call, right after deploy (Fn's c = 8 tail: its pool
+growing, §31.11); not measurements. At 75 requests/s per worker (13.3 ms between calls) every
+platform has ample headroom. The session runs with io_noop as written.
+
+### 42.10 Outcome (efee_amend42_9_, 2026-12-11/12, written 2026-12-12)
+
+Session `efee_amend42_9_`: 23:19–02:11 UTC, 9 platform legs and 10 plain blocks, all passed first
+time (failed_legs = 0, no `_r2`). Checked in adjudication: deployed arm io=noop 20/20 on all 9 legs;
+15000 of 15000 answered in all 95 runs; every run usable (rules 2–5 applied by the tool); charger on,
+battery full; kernel 7.0.0-48. **No contamination like §42.7**: the apt timers were stopped and
+started again at 07:11:17 local, after the session's last step; host CPU per run is flat within every
+leg (OpenFaaS 0.84–0.90, Fn 0.63–0.68, Knative 0.95–1.04, plain 0.43–0.51 cores); plain block medians
+11.6–12.3 mJ over the night (`efee_`: 27.0–35.9). Numbers: `tools/efee_analysis.py --amend 42.9` →
+`results/efee_amend42_9_analysis/efee.{json,md}`. Per request, medians, 15 platform runs and 30 plain
+runs per arm:
+
+| arm | platform mJ | plain mJ | energy fee mJ (95 %) | per pass mJ | CPU fee ms | cp ms | paper prints |
+|---|---|---|---|---|---|---|---|
+| OpenFaaS | 15.0 | 11.9 | 3.0 (2.3 to 3.9) | 2.7 / 3.6 / 2.5 | 1.06 | 0.44 | 3.0 mJ (2.3 to 3.9) |
+| Fn | 11.7 | 11.8 | −0.1 (−0.7 to 0.5) | −0.3 / −0.9 / 0.5 | 0.52 | 0.47 | not resolved, below 0.5 mJ |
+| Knative | 15.7 | 11.8 | 3.9 (3.6 to 4.7) | 3.9 / 3.8 / 4.0 | 1.06 | 0.48 | 3.9 mJ (3.6 to 4.7) |
+
+**Verdicts (as pre-registered).**
+- **R1 fails** (2 of 3): OpenFaaS and Knative are resolved, Fn is not. Finding: at 300 requests/s one
+  RAPL meter resolves a fee of 3–4 mJ per request; Fn's is smaller than it can resolve.
+- **R2 holds**: Knative's fee is the largest, in each of the three passes. Post hoc, Knative −
+  OpenFaaS = 0.9 mJ (−0.1 to 1.9): the interval includes 0, so write "largest", not "clearly larger".
+- **R3 holds**: every fee is below 10 mJ.
+
+**The fee depends on the idle value (post hoc, no verdict; `tools/efee_idle_basis.py`).** Fn's runs do
+draw more power than plain Docker (9.6–10.1 against about 9.2 W), but so does Fn when idle after its
+runs (6.30–6.42 against 5.59 W), and the second difference cancels the first. Each platform idles
+higher after its runs than freshly deployed in the calibration: OpenFaaS 6.59–6.96 against 5.65 W, Fn
+6.30–6.42 against 5.73, Knative 8.23–8.34 against 7.13. At 300 requests/s, 0.1 W of idle is 0.33 mJ.
+
+| arm | probe basis (cited) mJ | calibration basis mJ | total, idle included mJ |
+|---|---|---|---|
+| OpenFaaS | 3.0 (2.3 to 3.9) | 6.5 (6.2 to 6.9) | 7.2 (6.9 to 7.6) |
+| Fn | −0.1 (−0.7 to 0.5) | 1.2 (0.8 to 1.9) | 2.2 (1.8 to 2.8) |
+| Knative | 3.9 (3.6 to 4.7) | 7.2 (6.8 to 7.9) | 12.9 (12.5 to 13.6) |
+
+- The cited basis stays the probe (§42.5 rule 5, fixed before data); the others are not a replacement
+  for a fee that came out unresolved. The order Fn < OpenFaaS < Knative is the same on all three.
+- Fn's "below 0.5 mJ" is a bound on the energy **above its own idle after the runs**, not on all
+  the energy Fn costs. The paper must say what the fee is measured above.
+- The intervals resample runs only. Each leg has one idle probe, so its error is shared by the leg's 5
+  runs and is not in the interval; the spread between passes shows it (OpenFaaS's pass 2 has the
+  lowest idle, 6.59 W, and the highest fee, 3.6 mJ).
+- **Knative's total is a lower bound ("at least 12.9 mJ").** Its shared services (knative-serving,
+  kourier) and k3s ran through the whole session, plain blocks included: container start times
+  23:11:47–23:12:41 UTC, before the session start (23:19:41), and the same 21 containers with the same
+  restart counts in all 9 idle probes. Between Knative legs only the function's pods are removed. So
+  the plain baseline already holds their idle power, and the subtraction removes it from Knative's
+  total. OpenFaaS and Fn are torn down between legs: their totals are complete. The probe-basis fees
+  are not affected (the services are in both the runs and the idle probe). The missing part was not
+  measured (no state with k3s off); the order is unchanged, since Knative is already the highest.
+- OpenWhisk standalone, same total (added 2026-12-12, post hoc, no verdict; from `efee_`, 60 requests/s,
+  c = 1; `tools/efee_idle_basis.py --openwhisk`, VERIFIED_RESULTS K-T9): 155.3 mJ (153.8 to 158.7) with the
+  default log collector, 40.8 mJ (38.8 to 42.4) with the driver log store. Not comparable with the
+  300 requests/s totals above: at a lower rate fewer requests share the idle power.
+- The calibration basis is also not like for like: its plain state ("bare") has no function
+  container, while OpenFaaS and Knative were calibrated with 16 replicas up.
+- Why the idle is higher after the runs was not tested (the calibration is also up to 3 h earlier and
+  has had no requests).
+
+**Descriptive.** Latency fee 0.5 (OpenFaaS), 0.2 (Fn), 0.8 ms (Knative). Where the added host CPU goes
+(§42.6): control plane 0.44–0.48 ms on all three; the rest of the CPU fee is 0.74 (OpenFaaS), 0.08 (Fn)
+and 0.75 ms (Knative); the Docker term is slightly negative (−0.03 to −0.17). So the three control
+planes cost about the same CPU here, and what separates Fn from the other two is CPU outside the
+control plane (kernel, function side, load generator; not split further).
+
+**What the paper can say.** Light-platform rows from this session, OpenWhisk standalone from `efee_`,
+handler, rate and concurrency in the table note (§42.9 reporting rule). No ratio between the two
+groups: different session, rate and handler (rule 4).
+
+**Do not repeat.** No further session to make Fn's fee positive (rule 1). Do not switch the idle
+basis for Fn alone.

@@ -72,6 +72,15 @@
 # so 3000 at c = 64 sent 2944 and failed the count gate (runbook §38.6, amendment §38.7).
 # --block A2 (§38.7): slot A's base and over legs again (OpenFaaS + Fn), prefix w6_a2_.
 #
+# --workload efee (runbook §42, energy fee): the energy a platform adds per request. Every platform
+# leg is bracketed by plain-Docker blocks (tools/plain_docker.py, the same function in one container,
+# no platform): plain, OpenFaaS, plain, Fn, plain, Knative, plain, OpenWhisk standalone with its
+# default log collector (cli), plain, OpenWhisk with the driver log store, plain, then the five
+# platform legs again in reverse order, each followed by a plain block (10 platform legs, 11 plain
+# blocks). One handler for all (workloads/io_sleep, a 5 ms wait; §42.9: io_noop), c = 1, and every measured run at
+# the same fixed rate (EFEE_RATE requests/s: SAQEF_QPS for the platforms, --qps for plain). Fn with
+# FN_DISABLE_READONLY_ROOTFS=1 as in W5. Prefix efee_. Always with --hygiene. Handlers restored on exit.
+#
 # --arm owlog29 (runbook §29): OpenWhisk only, CPU-bound handler, c = 1/4/8, each c measured
 # twice in the same session: the standalone's default log collector (one `docker logs` per
 # activation) and SAQEF_OW_LOGSTORE=driver (none). Order alternates per c. Prefix owlog29_.
@@ -123,7 +132,8 @@ case "$WORKLOAD" in
     cold) PFX="cold_"; HYGIENE=1 ;;
     io) PFX="io_"; HYGIENE=1 ;;
     fail) PFX="w6_"; HYGIENE=1 ;;
-    *) echo "unknown --workload '$WORKLOAD' (cpu|payload|memory|burst|cold|io|fail)" >&2; exit 2 ;;
+    efee) PFX="efee_"; HYGIENE=1 ;;
+    *) echo "unknown --workload '$WORKLOAD' (cpu|payload|memory|burst|cold|io|fail|efee)" >&2; exit 2 ;;
 esac
 # W4 legs (runbook §32), in run order: "block platform arm". A block is one platform's legs; the
 # within-platform comparisons never cross a block. cold = pool emptied before every run
@@ -282,11 +292,31 @@ leg_rps() {   # stamp platform(long)
     done
     return 1
 }
+# Energy fee (runbook §42.2): "plain NN" or "plat P PASS", in run order. P: of fn kn owcli owdrv.
+EFEE_RATE=60          # requests/s, every measured run (OpenWhisk's default log collector caps c = 1 near 100)
+EFEE_PLAIN_REPEAT=3   # measured runs per plain block (+ its own 60 s idle probe)
+EFEE_CONC=1           # hey workers, platform legs and plain blocks alike (§42.9: 4)
+EFEE_IO=sleep         # handler arm, workloads/io_<arm> (§42.9: noop, a call that returns at once)
+EFEE_STEPS=()
+if [ "$WORKLOAD" = efee ]; then
+    k=1
+    passes=("1 of fn kn owcli owdrv" "2 owdrv owcli kn fn of")
+    [ "$AMEND" = 42.9 ] && passes=("1 of fn kn" "2 kn fn of" "3 of fn kn")   # §42.9: light platforms, 3 passes
+    for pa in "${passes[@]}"; do
+        read -r pass plats <<< "$pa"
+        [ "$pass" = 1 ] && { EFEE_STEPS+=("plain $(printf %02d $k)"); k=$((k + 1)); }
+        for p in $plats; do
+            EFEE_STEPS+=("plat $p $pass" "plain $(printf %02d $k)"); k=$((k + 1))
+        done
+    done
+fi
+efee_short() { case "$1" in owcli|owdrv) echo ow ;; *) echo "$1" ;; esac; }
+efee_logstore() { case "$1" in owcli) echo cli ;; owdrv) echo driver ;; esac; }
 PAYLOAD_SIZES=(1k 64k 512k)
 # Amendments: a fixed, named set of legs, run under their own prefix so they can never be
 # mistaken for the main session. Each must be pre-registered in the COMMITTED runbook
 # (pre-flight check 7). Not a generic leg picker: §28.4 rule 2 forbids ad hoc re-runs.
-AMEND_LEGS=()
+AMEND_LEGS=() EFEE_AMEND_PLATS=""
 BURST_REPEAT=$LIGHT_REPEAT BURST_DISCARD=0 BURST_DEFER=0   # light-platform burst legs; §31.13 overrides for Fn
 if [ -n "$AMEND" ]; then
     case "$WORKLOAD:$AMEND" in
@@ -303,8 +333,13 @@ if [ -n "$AMEND" ]; then
         burst:31.15) BURST_LEGS=("fn b500" "fn b100"); BURST_REPEAT=$OW_REPEAT
                      BURST_DISCARD=$OW_DISCARD BURST_DEFER=1; PFX="burst_amend${AMEND/./_}_" ;;
         burst:31.13) echo "amendment 31.13 is closed (outcome §31.14); its re-run is --amend 31.15" >&2; exit 2 ;;
-        payload:*|burst:*) echo "unknown amendment '$AMEND' for --workload $WORKLOAD (known: payload 28.8 33.1, burst 31.15)" >&2; exit 2 ;;
-        *) echo "--amend needs --workload payload or burst" >&2; exit 2 ;;
+        # §42.9: the three light platforms again at 300 requests/s, c = 4, 15000 requests per run
+        # (efee_ fees not resolved at 60/s; efee_of_2 overlapped an upgrade). §42.8 withdrawn before data.
+        efee:42.9) PFX="efee_amend${AMEND/./_}_"; EFEE_AMEND_PLATS="of fn kn"; export SAQEF_CALIB_STATES="openfaas,fn,knative"
+                   EFEE_RATE=300; EFEE_CONC=4; EFEE_PLAIN_REPEAT=5; TOTAL=15000; EFEE_IO=noop ;;
+        efee:42.8) echo "amendment 42.8 was withdrawn before any data; the redo is --amend 42.9 (runbook §42.9)" >&2; exit 2 ;;
+        payload:*|burst:*|efee:*) echo "unknown amendment '$AMEND' for --workload $WORKLOAD (known: payload 28.8 33.1, burst 31.15, efee 42.9)" >&2; exit 2 ;;
+        *) echo "--amend needs --workload payload, burst or efee" >&2; exit 2 ;;
     esac
 fi
 # Arms: a fixed, named comparison under its own prefix, pre-registered in the committed
@@ -415,6 +450,28 @@ archive_stopped() {
     done
     [ -e "$REPO/results/idle_w_calibration/lock_${PFX}calib" ] && mv "$REPO/results/idle_w_calibration/lock_${PFX}calib" "$dest/idle_w_calibration/"
     echo "$dest"
+}
+
+# Ubuntu's daily package timers (§42.7). go.sh stops them for a session; the exit trap starts
+# them again (only those enabled; a stop does not survive a reboot anyway).
+APT_TIMERS="apt-daily.timer apt-daily-upgrade.timer"
+apt_jobs_active() {
+    local u
+    for u in apt-daily.service apt-daily-upgrade.service; do
+        systemctl is-active --quiet "$u" 2>/dev/null && printf ' %s' "$u"
+    done
+    return 0
+}
+apt_timers_state() {
+    local t
+    for t in $APT_TIMERS; do printf '%s=%s ' "$t" "$(systemctl is-active "$t" 2>/dev/null)"; done
+}
+restore_apt_timers() {
+    local t
+    for t in $APT_TIMERS; do
+        systemctl is-enabled --quiet "$t" 2>/dev/null && systemctl start --no-block "$t" 2>/dev/null
+    done
+    return 0
 }
 
 preflight() {
@@ -528,6 +585,9 @@ PY
     if [ "$WORKLOAD" = cold ] && [ "$PART" != 1 ] && [ -z "$(cold_done_blocks; ls -d "$REPO"/results/cold_session 2>/dev/null)" ]; then
         bad "--part $PART: no earlier W4 part on disk (results/cold_session) to continue"
     fi
+    if [ "$WORKLOAD" = efee ] && ! grep -qF "Workload efee: pre-registered" <<<"$prereg"; then
+        bad "the energy fee session is not pre-registered in the committed runbook (need the line 'Workload efee: pre-registered')"
+    fi
     if [ -n "$ARM" ] && ! grep -qF "Arm $ARM: pre-registered" <<<"$prereg"; then
         bad "arm $ARM is not pre-registered in the committed runbook (need the line 'Arm $ARM: pre-registered')"
     fi
@@ -548,6 +608,12 @@ PY
         echo "  power: $(power_state), clock under 4-core load ${mhz} MHz (need >= $MIN_LOADED_MHZ)"
         [ "$mhz" -ge "$MIN_LOADED_MHZ" ] || bad "CPU held at ${mhz} MHz under load (need >= $MIN_LOADED_MHZ): firmware power cap -- use the full-power charger, let the battery charge (§31.14)"
     fi
+
+    # 9. no system package job running (§42.7: an unattended upgrade ran inside efee_of_2; go.sh
+    # stops the apt timers for the session and waits out a running job before launching)
+    local aj; aj=$(apt_jobs_active)
+    [ -z "$aj" ] || bad "system package job running:$aj -- wait for it to finish"
+    echo "  apt timers: $(apt_timers_state)"
 
     # 6. headless + no interactive applications
     local g ag
@@ -580,6 +646,7 @@ snapshot_box() {   # pre|post -- two files, so the post snapshot cannot overwrit
         echo "fn_disable_readonly_rootfs: ${FN_DISABLE_READONLY_ROOTFS:-unset}"
         echo "handlers: $(cd "$REPO" && sha256sum hello/func.py OF_FUNCTION/handler.py OF_FUNCTION/index.py KNATIVE_FUNCTION/app.py OW_FUNCTION/hello.py | awk '{printf "%s=%s ", $2, substr($1,1,12)}')"
         echo "uname: $(uname -a)"
+        echo "apt: $(apt_timers_state)jobs:$(apt_jobs_active)"
         echo "hey: $(readlink -f "$(command -v hey)") $(sha256sum "$(readlink -f "$(command -v hey)")" | cut -d' ' -f1)"
         echo "power_profile: $(powerprofilesctl get 2>/dev/null)"
         echo "epp: $(epp_values)"
@@ -774,6 +841,9 @@ if [ "$CHECK_ONLY" = 1 ] || [ "$DRY_RUN" = 1 ]; then
         elif [ "$WORKLOAD" = io ]; then
             echo "  FN_DISABLE_READONLY_ROOTFS=1 for the whole session (Fn, §35.1)"
             echo "  probe the disk and mixed arms on: $IO_PLATS (swap, rebuild OF/Kn, deploy, GET at c = 1 and 8, reply names io=ARM); disk: tmpfs or median wait < 50 us excludes that platform from the disk arm"
+        elif [ "$WORKLOAD" = efee ]; then
+            echo "  FN_DISABLE_READONLY_ROOTFS=1 for the whole session (Fn, as W5)"
+            echo "  swap handlers -> workloads/io_${EFEE_IO} ($([ "$EFEE_IO" = noop ] && echo "returns at once" || echo "5 ms wait")), rebuild OF/Kn images"
         else
             echo "  rebuild OF/Kn images from the working-tree handlers"
         fi
@@ -809,6 +879,18 @@ if [ "$CHECK_ONLY" = 1 ] || [ "$DRY_RUN" = 1 ]; then
                 echo "  ${PFX}${p}_${arm}: w6_$(w6_handler "$arm") $(w6_leg_desc "$p" "$arm")$([ "$p" = ow ] && echo " + JVM thread sampler")"
             done
             [ "$BLOCK" = A2 ] || echo "  half: SAQEF_QPS = 0.5 x the throughput of the same platform's ${PFX}<p>_base leg (skipped if that leg is missing)"
+            echo "  restore handlers + rebuild OF/Kn images"
+        elif [ "$WORKLOAD" = efee ]; then
+            for step in "${EFEE_STEPS[@]}"; do
+                read -r kind a b <<< "$step"
+                if [ "$kind" = plain ]; then
+                    echo "  ${PFX}plain_${a}: io_${EFEE_IO} plain-Docker block (tools/plain_docker.py), c = $EFEE_CONC, --qps $EFEE_RATE, --total $TOTAL, $EFEE_PLAIN_REPEAT runs + 60 s idle probe"
+                elif [ "$(efee_short "$a")" = ow ]; then
+                    echo "  ${PFX}${a}_${b}: io_${EFEE_IO} SAQEF_QPS=$EFEE_RATE SAQEF_OW_LOGSTORE=$(efee_logstore "$a") --concurrency 1 --repeat $OW_REPEAT --discard-warmup $OW_DISCARD + JVM thread sampler"
+                else
+                    echo "  ${PFX}${a}_${b}: io_${EFEE_IO} SAQEF_QPS=$EFEE_RATE --concurrency $EFEE_CONC --total $TOTAL --repeat $LIGHT_REPEAT"
+                fi
+            done
             echo "  restore handlers + rebuild OF/Kn images"
         elif [ "$WORKLOAD" = io ]; then
             for leg in "${IO_LEGS[@]}"; do
@@ -883,6 +965,7 @@ restore_handlers() {
 }
 restore_gui() {
     [ "$RESTORE_GUI" = 1 ] || return 0
+    restore_apt_timers
     systemctl stop saqef-guard.timer 2>/dev/null || true
     systemctl stop --no-block saqef-screen 2>/dev/null || true
     systemctl start --no-block display-manager || true
@@ -902,6 +985,12 @@ fi
 if [ "$WORKLOAD" = payload ]; then
     say ">>> swap handlers to the payload echo"
     bash "$REPO/tools/workload.sh" swap payload || { say "ABORT: handler swap failed"; exit 6; }
+fi
+if [ "$WORKLOAD" = efee ]; then
+    export FN_DISABLE_READONLY_ROOTFS=1
+    say "Fn: FN_DISABLE_READONLY_ROOTFS=1 for the whole session (as W5)"
+    say ">>> swap handlers to io_${EFEE_IO} (runbook §42${AMEND:+, amendment $AMEND})"
+    bash "$REPO/tools/workload.sh" swap "io_${EFEE_IO}" || { say "ABORT: handler swap failed"; exit 6; }
 fi
 say ">>> rebuild OF/Kn images from the working-tree handlers"
 bash "$REPO/tools/workload.sh" build || { say "ABORT: image build failed"; exit 6; }
@@ -984,14 +1073,14 @@ say ">>> idle_w calibration (bare + ${SAQEF_CALIB_STATES:-all four platforms}, 3
 bash "$REPO/tools/run_lock_session.sh" --stamp "${PFX}calib" --platforms none \
     >> "$SESS/calibration.log" 2>&1
 CAL="$REPO/results/idle_w_calibration/lock_${PFX}calib"
-if [ -n "$BLOCK" ]; then
-    # a W5 / W6 slot calibrated only bare + its own platforms; only those values are passed on
+if [ -n "$BLOCK" ] || [ -n "$EFEE_AMEND_PLATS" ]; then
+    # a W5 / W6 slot (or §42.8) calibrated only bare + its own platforms; only those values are passed on
     IW=(--skip-idle-calib --idle-w-source "$CAL")
-    for sp in ${W6_PLATS:-$IO_PLATS}; do
+    for sp in ${EFEE_AMEND_PLATS:-${W6_PLATS:-$IO_PLATS}}; do
         w=$(read_calib "$CAL" "${LONG[$sp]}") || { say "ABORT: idle_w calibration incomplete in $CAL (${LONG[$sp]}) -- no energy number would be valid"; exit 5; }
         IW+=("--idle-w-$sp" "$w")
     done
-    say "idle_w (this slot, block $BLOCK): ${IW[*]:3} bare=$(read_calib "$CAL" bare 2>/dev/null)"
+    say "idle_w (this slot${BLOCK:+, block $BLOCK}${AMEND:+, amendment $AMEND}): ${IW[*]:3} bare=$(read_calib "$CAL" bare 2>/dev/null)"
 else
 if ! W_OF=$(read_calib "$CAL" openfaas) || ! W_FN=$(read_calib "$CAL" fn) \
    || ! W_KN=$(read_calib "$CAL" knative) || ! W_OW=$(read_calib "$CAL" openwhisk); then
@@ -1138,6 +1227,48 @@ elif [ "$WORKLOAD" = io ]; then
             && say "    plain $arm: $(tail -1 "$SESS/plain_${arm}.log")" \
             || say "    plain $arm: FAILED -- see $SESS/plain_${arm}.log (descriptive target; no retry)"
     done
+elif [ "$WORKLOAD" = efee ]; then
+    say "=== energy fee${AMEND:+ (amendment $AMEND)}: ${#EFEE_STEPS[@]} steps ($(printf '%s\n' "${EFEE_STEPS[@]}" | grep -c '^plat') platform legs, $(printf '%s\n' "${EFEE_STEPS[@]}" | grep -c '^plain') plain blocks), io_${EFEE_IO}, c = ${EFEE_CONC}, ${EFEE_RATE} requests/s, ${TOTAL} requests per run"
+    [ "$(bash "$REPO/tools/workload.sh" io-variant 2>/dev/null)" = "$EFEE_IO" ] \
+        || { say "ABORT: handlers are not the io_${EFEE_IO} arm"; exit 6; }
+    export SAQEF_WORKLOAD_VARIANT="io_${EFEE_IO}" SAQEF_EXPECT_IO="$EFEE_IO"
+    for step in "${EFEE_STEPS[@]}"; do
+        read -r kind a b <<< "$step"
+        if [ "$kind" = plain ]; then
+            if [ "$(ac_online)" != 1 ] || [ "$(battery_status | cut -d' ' -f1)" = Discharging ]; then
+                say "ABORT: power lost before ${PFX}plain_${a} ($(power_state)); nothing more measured"
+                exit 8
+            fi
+            box_hygiene "plain_${a}"
+            wait_quiet
+            say ">>> plain-Docker block ${PFX}plain_${a} (io_${EFEE_IO}, c = ${EFEE_CONC}, ${EFEE_RATE} requests/s)"
+            t0=$(pkg_temp)
+            python3 "$REPO/tools/plain_docker.py" --arm "$EFEE_IO" --concurrency "$EFEE_CONC" --qps "$EFEE_RATE" \
+                --total "$TOTAL" --repeat "$EFEE_PLAIN_REPEAT" --out "$REPO/results/${PFX}plain_${a}" \
+                --note "energy fee plain block (runbook §42)" >> "$SESS/plain_${a}.log" 2>&1
+            rc=$?
+            printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$(ts)" "${PFX}plain_${a}" plain 1 "$rc" \
+                "$([ "$rc" = 0 ] && echo True || echo False)" NA NA "$t0" "$(pkg_temp)" >> "$CKPT"
+            if [ "$rc" = 0 ]; then say "    plain ${a}: $(tail -1 "$SESS/plain_${a}.log")"
+            else say "    plain ${a}: FAILED rc=$rc -- see $SESS/plain_${a}.log (no retry, §42.4 rule 3)"; fi
+        else
+            sp=$(efee_short "$a")
+            export SAQEF_QPS="$EFEE_RATE"
+            if [ "$sp" = ow ]; then
+                export SAQEF_OW_LOGSTORE="$(efee_logstore "$a")"
+                say "    OW activation log store for this leg: $SAQEF_OW_LOGSTORE"
+                run_one "${PFX}${a}_${b}" ow openwhisk --concurrency 1 --repeat "$OW_REPEAT" \
+                    --discard-warmup "$OW_DISCARD" --ow-duration 420 "${IW[@]}" \
+                    || failed=$((failed + 1))
+                unset SAQEF_OW_LOGSTORE
+            else
+                run_one "${PFX}${a}_${b}" "$sp" "${LONG[$sp]}" --concurrency "$EFEE_CONC" --repeat "$LIGHT_REPEAT" "${IW[@]}" \
+                    || failed=$((failed + 1))
+            fi
+            unset SAQEF_QPS
+        fi
+    done
+    unset SAQEF_WORKLOAD_VARIANT SAQEF_EXPECT_IO
 elif [ "$WORKLOAD" = memory ]; then
     say "=== W2 memory: ${#MEM_LEGS[@]} legs, two arms per platform/c, OW with the driver log store"
     for leg in "${MEM_LEGS[@]}"; do

@@ -336,7 +336,7 @@ case "${1:-}" in
     bodies) bodies "${2:?dir}" ;;
     probe) probe "${2:?dir}" "${3:-}" ;;
     probe-mem) probe_mem "${2:?kib}" "${3:-}" ;;
-    probe-io) probe_io "${2:?arm: spin, sleep, disk or mixed}" "${3:-}" ;;
+    probe-io) probe_io "${2:?arm: spin, sleep, disk, mixed or noop}" "${3:-}" ;;
     variant) variant ;;
     io-variant) io_variant ;;
     probe-w6) probe_w6 "${2:?arm: base, fail5, fail20 or alt}" "${3:-}" ;;
